@@ -1145,6 +1145,117 @@ def _build_minimax_m3_nvfp4_device_pool_group(
     )
 
 
+def _csa_page_buffers(pool, layer: int) -> list[torch.Tensor]:
+    """Page views in storage order. A shared-topk layer has no indexer row."""
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+    if isinstance(pool, DSATokenToKVPool):
+        index = pool.index_k_with_scale_buffer[layer]
+        kv = pool.kv_buffer[layer]
+        pages = kv.shape[0] // pool.page_size
+        kv = kv[: pages * pool.page_size].view(pages, pool.page_size, *kv.shape[1:])
+        return [index, kv] if index.numel() else [kv]
+
+    parts = []
+    slot = pool.indexer_layer_id_to_slot.get(pool.start_layer + layer)
+    if slot is not None:
+        parts.append(pool.index_k_buffer[slot])
+        if pool.index_k_scale_buffer is not None:
+            parts.append(pool.index_k_scale_buffer[slot])
+    if pool.use_combined_kv_buffer:
+        parts.append(pool.kv_buffer[layer])
+    else:
+        parts.append(pool.k_buffer[layer])
+        if pool.v_buffer.numel():
+            parts.append(pool.v_buffer[layer])
+    return parts
+
+
+def build_csa_device_pool_group(
+    *, kvcache: Any, page_size: int, params: Any, components: set[ComponentType]
+) -> DevicePoolGroup:
+    """Pack each page's indexer and main KV in local model-layer order."""
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+        _stage_local_layer_mapping,
+    )
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
+    from sglang.srt.utils import is_npu
+
+    if get_memory().hicache_storage_key_scheme == "unified":
+        raise ValueError("CSA aggregation requires rank-suffixed storage keys.")
+    if params.mtp_draft_device_pools or params.sidecar_draft_device_pools:
+        raise ValueError("CSA aggregation does not support draft KV.")
+
+    hybrid = isinstance(kvcache, HybridLinearKVPool)
+    expected = (
+        {ComponentType.FULL, ComponentType.MAMBA} if hybrid else {ComponentType.FULL}
+    )
+    if components != expected:
+        raise ValueError(f"Unsupported CSA linker components: {components}.")
+    pool = kvcache.full_kv_pool if hybrid else kvcache
+    if is_npu():
+        from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+            NPUDSATokenToKVPool,
+            NPUMLATokenToKVPool,
+        )
+
+        if (
+            type(pool) not in (NPUDSATokenToKVPool, NPUMLATokenToKVPool)
+            or pool.index_k_buffer is None
+            or pool.enable_sparsity_driven_kv_offload
+        ):
+            raise ValueError(
+                "CSA aggregation requires resident NPU KV and indexer buffers."
+            )
+    elif type(pool) is not DSATokenToKVPool:
+        raise ValueError("CSA aggregation requires a DSA KV pool.")
+    if (
+        pool.page_size != page_size
+        or pool.index_page_size * pool.index_kpool != page_size
+    ):
+        raise ValueError("CSA aggregation requires matching KV and indexer pages.")
+    if get_parallel().attn_dcp_size > 1:
+        raise ValueError("CSA aggregation does not support attention DCP.")
+
+    full_mapping = (
+        _stage_local_layer_mapping(
+            kvcache.full_attention_layer_id_mapping, kvcache.start_layer
+        )
+        if hybrid
+        else {layer: layer for layer in range(pool.layer_num)}
+    )
+    buffers = []
+    mapping = {}
+    for layer, index in sorted(full_mapping.items()):
+        start = len(buffers)
+        buffers.extend(_csa_page_buffers(pool, index))
+        mapping[layer] = tuple(range(start, len(buffers)))
+    if any(not buf.numel() or not buf.is_contiguous() for buf in buffers):
+        raise ValueError("CSA aggregation requires nonempty, contiguous page buffers.")
+    entries = [
+        DevicePoolEntry(
+            name=PoolName.KV,
+            indices_from_pool=PoolName.KV,
+            device_pool=pool,
+            components=[buffers],
+            layer_mapping=mapping,
+            page_size=page_size,
+            rows_are_pages=True,
+            tp_replicated=hybrid,
+        )
+    ]
+    if hybrid:
+        entries.append(
+            _mamba_device_pool_entry(
+                params.token_to_kv_pool_allocator.state,
+                kvcache.start_layer,
+                params.mtp_draft_mamba_pools,
+            )
+        )
+    num_layers = 1 + max(layer for entry in entries for layer in entry.layer_mapping)
+    return DevicePoolGroup(entries, num_layers, page_size, rank_replicated=not hybrid)
+
+
 def resolve_hybrid_device_pool_group(
     *,
     kvcache: Any,
