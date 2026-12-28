@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_key_identity import (
     build_linker_storage_layout,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+    build_csa_device_pool_group,
     resolve_hybrid_device_pool_group,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_staging import (
@@ -163,7 +164,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.forward_stream = forward_stream
         self.page_size = params.page_size
         kvcache = params.token_to_kv_pool_allocator.get_kvcache()
-        self.pool_group = resolve_hybrid_device_pool_group(
+        extra_config = deepcopy(extra_config or {})
+        aggregate_csa = extra_config.pop("linker_csa_aggregate", False)
+        build_group = (
+            build_csa_device_pool_group
+            if aggregate_csa
+            else resolve_hybrid_device_pool_group
+        )
+        self.pool_group = build_group(
             kvcache=kvcache,
             page_size=self.page_size,
             params=params,
@@ -181,7 +189,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tp_size = torch.distributed.get_world_size(group=tp_group)
         rank_replicated = self.pool_group.rank_replicated
         self.offload_owner = not rank_replicated or tp_rank == 0
-        extra_config = deepcopy(extra_config or {})
         self.load_layer_group = max(
             1,
             int(extra_config.get("linker_load_layer_group", DEFAULT_LOAD_LAYER_GROUP)),
@@ -287,6 +294,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             dcp_size=get_parallel().attn_dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
         )
+        if aggregate_csa:
+            # Keep rank ownership while isolating different page layouts and legacy keys.
+            kv = self.pools[PoolName.KV]
+            layout_id = [(tuple(buf.shape[1:]), buf.dtype) for buf in kv.kv_buffer]
+            digest = hashlib.sha256(
+                str((kv.layer_mapping, layout_id)).encode()
+            ).hexdigest()[:16]
+            suffix = self.storage.pool_suffixes.get(PoolName.KV, storage_suffix)
+            self.storage.pool_suffixes[PoolName.KV] = f"{suffix}_csa_v1_{digest}"
         logger.info(
             "Mooncake direct linker storage topology: "
             "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "
